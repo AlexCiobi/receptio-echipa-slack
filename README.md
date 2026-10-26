@@ -13,6 +13,12 @@ Podul dintre workspace-ul Slack „Receptio” (receptio-workspace.slack.com) ș
 - **#aprobari**: tot ce apare în `De aprobat.md` vine singur aici, cu butoanele **Aprob** și **Respinge** (cu motiv).
   Aprob = șeful de cabinet execută (și respectă condițiile din intrare). Doar Alexandru poate apăsa.
 - **Comenzi**: `/sedinta` (fiecare raportează în fir, apoi deciziile), `/aprobari` (le pune din nou), `/demo cu cine, când`.
+- **Cât consumă:** implicit fiecare angajat merge pe Sonnet, cu gândire puțină și doar cu uneltele de care are nevoie
+  (măsurat 26 oct: un mesaj simplu 0,057 $ față de 0,20 $ înainte, pe Opus cu tot încărcat). Scrie `!greu` la
+  începutul mesajului pentru o sarcină grea (Opus, gândire multă) și `!rapid` pentru o întrebare simplă (Haiku, de
+  zeci de ori mai ieftin). O conversație se continuă doar dacă ultimul mesaj e din ultima jumătate de oră și are
+  sub 8 mesaje; altfel angajatul pornește proaspăt, cu ultimele mesaje din Slack ca text. Costul fiecărui mesaj
+  apare în `logs/birou.log`.
 - ⏳ pe mesajul tău = lucrează; ✅ = gata. După 2 minute spune „Încă lucrez”. Cel mult două sarcini deodată.
 
 ## Cum rulează

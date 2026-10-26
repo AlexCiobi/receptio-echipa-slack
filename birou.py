@@ -35,6 +35,10 @@ from slack_text import bucati, din_markdown
 AICI = Path(__file__).parent
 STARE = AICI / "state.json"
 PARALEL = 2
+MODEL_IMPLICIT = "sonnet"
+CU_CONECTORI = {"radu-vanzari", "victor-finante"}   # au nevoie de Gmail sau Calendar
+PAUZA_CONVERSATIE = 30 * 60   # după atâta liniște, memoria rapidă a modelului a expirat oricum
+MAX_RELUARI = 8               # o conversație lungă se reîncarcă la fiecare mesaj; după 8, pornim una nouă
 TIMP_MAXIM = 30 * 60
 
 STIL = (
@@ -70,6 +74,17 @@ def e_limita(text: str) -> bool:
     return "limit" in t or "out of extra usage" in t or "usage" in t and "resets" in t
 
 
+def mod_de_lucru(text: str) -> tuple[str, str, str]:
+    """Implicit Sonnet, cu gândire puțină. „!greu” la început = Opus, gândire multă (sarcini grele);
+    „!rapid” = Haiku (întrebări simple, de zeci de ori mai ieftin)."""
+    t = text.strip()
+    if t.lower().startswith("!greu"):
+        return "opus", "high", t[5:].strip()
+    if t.lower().startswith("!rapid"):
+        return "haiku", "low", t[6:].strip()
+    return MODEL_IMPLICIT, "low", t
+
+
 class Stare:
     def __init__(self) -> None:
         d = json.loads(STARE.read_text()) if STARE.exists() else {}
@@ -78,6 +93,7 @@ class Stare:
         self.aprobari: dict[str, dict] = d.get("aprobari", {})    # "nr:titlu" -> {canal, ts, decis}
         self.canale: dict[str, str] = d.get("canale", {})
         self.salutati: list[str] = d.get("salutati", [])
+        self.meta: dict[str, dict] = d.get("meta", {})            # cheie -> {id, n, ultima}
 
     def salveaza(self) -> None:
         STARE.write_text(json.dumps(self.__dict__, ensure_ascii=False, indent=1))
@@ -105,15 +121,19 @@ class Birou:
     # ---------- Claude ----------
 
     async def claude(self, prompt: str, agent: str | None = None, sesiune: str | None = None,
-                     model: str | None = None) -> tuple[str, str]:
+                     model: str | None = None, efort: str = "low") -> tuple[str, str]:
+        """Rulează un angajat. Context minim: doar setările biroului, fără plugin-urile lui Alexandru, iar
+        uneltele de afară (Gmail etc.) doar la cine are nevoie de ele. Măsurat pe 26 oct: un mesaj simplu
+        costa 0,20 $ pe Opus cu tot încărcat, 0,057 $ pe Sonnet cu context minim."""
         args = ["claude", "-p", "--permission-mode", "bypassPermissions", "--output-format", "json",
-                "--append-system-prompt", STIL]
+                "--append-system-prompt", STIL, "--model", model or MODEL_IMPLICIT, "--effort", efort,
+                "--setting-sources", "project,local", "--exclude-dynamic-system-prompt-sections"]
         if agent:
-            args += ["--agent", agent]
+            args += ["--agent", agent, "--disable-slash-commands"]
+            if agent not in CU_CONECTORI:
+                args += ["--strict-mcp-config"]
         if sesiune:
             args += ["--resume", sesiune]
-        if model:
-            args += ["--model", model]
         args.append(prompt)
         async with self.sem:
             start = time.monotonic()
@@ -125,7 +145,7 @@ class Birou:
             except asyncio.TimeoutError:
                 proc.kill()
                 raise RuntimeError("a durat peste 30 de minute și am oprit-o") from None
-            log.info("claude %s: %.0f s, cod %s", agent or "sef", time.monotonic() - start, proc.returncode)
+            durata = time.monotonic() - start
         brut = out.decode(errors="replace")
         try:
             d = json.loads(brut)
@@ -134,14 +154,16 @@ class Birou:
             if e_limita(text):
                 raise Limita(text) from None
             if sesiune and "conversation" in text.lower():
-                return await self.claude(prompt, agent, None, model)
+                return await self.claude(prompt, agent, None, model, efort)
             raise RuntimeError(text[-400:] or f"claude a ieșit cu codul {proc.returncode}") from None
         rezultat = (d.get("result") or "").strip()
+        log.info("claude %s: %.0f s, %s, %.3f $", agent or "sef", durata, model or MODEL_IMPLICIT,
+                 d.get("total_cost_usd") or 0)
         if d.get("is_error"):
             if e_limita(rezultat):
                 raise Limita(rezultat)
             if sesiune and "conversation" in rezultat.lower():
-                return await self.claude(prompt, agent, None, model)
+                return await self.claude(prompt, agent, None, model, efort)
             raise RuntimeError(rezultat[-400:] or "eroare fără mesaj")
         return rezultat, d.get("session_id", "")
 
@@ -202,12 +224,18 @@ class Birou:
             self.stare.salveaza()
             await self.posteaza(a, canal, "Am pornit o conversație nouă.", fir)
             return
+        model, efort, text = mod_de_lucru(text)
         async with self.lacate[cheie]:
             await self.reactie(a, canal, ts_mesaj, "hourglass_flowing_sand")
             reamintire = asyncio.create_task(self._inca_lucrez(a, canal, fir))
             try:
+                sesiune, context = await self._sesiune_sau_istoric(a, cheie, canal, fir, ts_mesaj)
                 rezultat, sesiune = await self.claude(
-                    f"[Slack, {unde}, de la Alexandru] {text}", agent=a.agent, sesiune=self.stare.sesiuni.get(cheie))
+                    f"[Slack, {unde}, de la Alexandru] {context}{text}", agent=a.agent, sesiune=sesiune,
+                    model=model, efort=efort)
+                info = self.stare.meta.setdefault(cheie, {"n": 0})
+                info["n"] = info.get("n", 0) + 1 if info.get("id") == sesiune else 1
+                info.update(id=sesiune, ultima=time.time())
                 if sesiune:
                     self.stare.sesiuni[cheie] = sesiune
                     self.stare.salveaza()
@@ -225,6 +253,32 @@ class Birou:
             finally:
                 reamintire.cancel()
                 await self.reactie(a, canal, ts_mesaj, "hourglass_flowing_sand", scoate=True)
+
+    async def _sesiune_sau_istoric(self, a: Angajat, cheie: str, canal: str, fir: str | None,
+                                   ts_mesaj: str) -> tuple[str | None, str]:
+        """Continuă conversația doar cât e ieftin (proaspătă și scurtă). Altfel pornește una nouă și îi dă
+        angajatului ultimele mesaje din Slack, ca text, ca să știe despre ce era vorba."""
+        info = self.stare.meta.get(cheie, {})
+        sesiune = self.stare.sesiuni.get(cheie)
+        if sesiune and time.time() - info.get("ultima", 0) < PAUZA_CONVERSATIE and info.get("n", 0) < MAX_RELUARI:
+            return sesiune, ""
+        try:
+            if fir:
+                msgs = (await self.client(SEF).conversations_replies(channel=canal, ts=fir, limit=50))["messages"]
+            else:
+                msgs = list(reversed((await self.client(a).conversations_history(channel=canal, limit=8))["messages"]))
+        except Exception:  # noqa: BLE001 - fără istoric, angajatul pornește doar de la mesajul nou
+            return None, ""
+        linii = []
+        for m in msgs[-7:]:
+            if m.get("ts") == ts_mesaj or not m.get("text"):
+                continue
+            cine = a.prenume if m.get("bot_id") else "Alexandru"
+            linii.append(f"{cine}: {m['text'][:500]}")
+        if not linii:
+            return None, ""
+        return None, "Ultimele mesaje din conversația asta, ca să știi contextul:\n" + "\n".join(linii) + \
+            "\n\nMesajul nou: "
 
     async def _inca_lucrez(self, a: Angajat, canal: str, fir: str | None) -> None:
         await asyncio.sleep(120)
@@ -351,7 +405,7 @@ class Birou:
             if a.key == "paul":
                 prompt += " Rulează și unelte/verificare și pune verdictul într-un rând."
             try:
-                rapoarte[a.key], _ = await self.claude(prompt, agent=a.agent, model="sonnet")
+                rapoarte[a.key], _ = await self.claude(prompt, agent=a.agent, model="haiku")
             except Exception as e:  # noqa: BLE001
                 rapoarte[a.key] = f"N-am putut raporta: {e}"
             await self.posteaza(a, canal, rapoarte[a.key], radacina)
