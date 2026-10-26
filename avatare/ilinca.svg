@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" fill="#1B1440"/>
+  <path d="M250 560 A 300 300 0 0 1 560 250" stroke="#EC4899" stroke-width="64" stroke-linecap="round" fill="none"/>
+  <rect x="186" y="540" width="128" height="200" rx="64" fill="#EC4899"/>
+  <text x="560" y="700" text-anchor="middle" font-family="Bricolage Grotesque" font-weight="800"
+        font-size="460" fill="#FFFFFF">I</text>
+  <circle cx="810" cy="300" r="34" fill="#EC4899"/>
+</svg>

@@ -1,0 +1,6 @@
+.env
+.venv/
+state.json
+logs/
+__pycache__/
+avatare/fonts/
