@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import subprocess
 import time
@@ -70,6 +71,15 @@ MOD_SEDINTA = (
     "Pentru Alexandru: (decizii sau informații de care ai nevoie, numerotate, cu varianta ta recomandată)\n"
     "Dacă n-ai nimic de la ultima ședință, spune doar „Nimic nou” și ce ai propune să faci săptămâna asta."
 )
+
+# Primul răspuns, imediat, ca Alexandru să știe că mesajul a ajuns. Nu pornește niciun model, deci nu costă.
+CONFIRMARI = [
+    "Am înțeles, mă ocup acum de asta.",
+    "Am primit. Mă apuc acum și revin cu răspunsul.",
+    "Sigur, mă ocup. Îți scriu imediat ce e gata.",
+    "Am înțeles. Lucrez la asta și revin.",
+    "Am preluat. Revin aici când termin.",
+]
 
 log = logging.getLogger("birou")
 
@@ -263,7 +273,7 @@ class Birou:
             pass
 
     async def raspunde(self, a: Angajat, text: str, canal: str, ts_mesaj: str, fir: str | None,
-                       cheie: str, unde: str) -> None:
+                       cheie: str, unde: str, confirma: bool = True) -> None:
         """Dă mesajul lui Alexandru angajatului și pune răspunsul pe Slack, sub numele lui."""
         if text.strip().lower() in ("nou", "conversatie noua", "conversație nouă", "/nou"):
             self.stare.sesiuni.pop(cheie, None)
@@ -273,6 +283,8 @@ class Birou:
         model, efort, text = mod_de_lucru(text)
         async with self.lacate[cheie]:
             await self.reactie(a, canal, ts_mesaj, "hourglass_flowing_sand")
+            if confirma:
+                await self.posteaza(a, canal, random.choice(CONFIRMARI), fir)
             reamintire = asyncio.create_task(self._inca_lucrez(a, canal, fir))
             try:
                 sesiune, context = await self._sesiune_sau_istoric(a, cheie, canal, fir, ts_mesaj)
@@ -640,7 +652,7 @@ class Birou:
             if motiv:
                 await self.raspunde(ang, f"Am respins „{a.get('subiect') or a.get('titlu')}” (acțiunea {id_}). "
                                          f"Ce să schimbi: {motiv}. Refă-o și pune-o din nou cu unelte/actiune.",
-                                    s["canal"], s["ts"], fir, cheie, "aprobare respinsă")
+                                    s["canal"], s["ts"], fir, cheie, "aprobare respinsă", confirma=False)
             return
         if a["tip"] == "email":
             await marcheaza(f"Se trimite… ({ora})")
@@ -667,7 +679,7 @@ class Birou:
         await self.raspunde(ang, f"Am apăsat «Fă-o» pentru „{a['titlu']}” (acțiunea {id_}). Fă acum exact pasul "
                                  f"descris, nimic în plus:\n{a['text']}\nApoi spune-mi ce s-a întâmplat, cu dovada "
                                  "(link, număr de confirmare sau captură trimisă cu FIȘIER:).",
-                            s["canal"], s["ts"], fir, cheie, "aprobare")
+                            s["canal"], s["ts"], fir, cheie, "aprobare", confirma=False)
 
     async def paznic_actiuni(self) -> None:
         while True:
