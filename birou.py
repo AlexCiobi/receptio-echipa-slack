@@ -15,6 +15,7 @@ import certificate  # noqa: F401  (înainte de orice HTTPS)
 import asyncio
 import json
 import logging
+import os
 import re
 import subprocess
 import time
@@ -27,6 +28,7 @@ from urllib.parse import quote
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 
+import actiuni
 from aprobari import Intrare, intrari
 from cheie import citeste
 from echipa import ANGAJATI, CANAL_APROBARI, CANAL_ECHIPA, DUPA_KEY, ECHIPA, SEF, TOTI, Angajat
@@ -37,6 +39,11 @@ STARE = AICI / "state.json"
 PARALEL = 2
 MODEL_IMPLICIT = "sonnet"
 CU_CONECTORI = {"radu-vanzari", "victor-finante"}   # au nevoie de Gmail sau Calendar
+# Browserul biroului (Chrome-ul lui, pornit de serviciul ro.receptio.browser): formulare, LinkedIn, site-uri.
+CU_BROWSER = {"radu-vanzari", "victor-finante", "ilinca-marketing", "elena-juridic"}
+MCP_BROWSER = Path(__file__).parent / "mcp_browser.json"
+# Fișierele trimise pe Slack pot veni doar de aici (seiful, clipurile randate, capturile browserului).
+LOCURI_FISIERE = [ECHIPA.parent, Path.home() / "recepta" / "web-video" / "out", Path.home() / ".receptio-birou" / "capturi"]
 PAUZA_CONVERSATIE = 30 * 60   # după atâta liniște, memoria rapidă a modelului a expirat oricum
 MAX_RELUARI = 8               # o conversație lungă se reîncarcă la fiecare mesaj; după 8, pornim una nouă
 TIMP_MAXIM = 30 * 60
@@ -50,7 +57,9 @@ STIL = (
     "dai calea ei. Nu poți pune întrebări cu butoane: le scrii numerotate, cu varianta recomandată. "
     "Dacă Alexandru îți cere să-i deschizi o notă sau un fișier pe laptop, pune la finalul răspunsului, pe un rând "
     "separat, „DESCHIDE: <calea notei, relativă la biroul Echipa sau la seiful Receptio>”; o deschide podul în "
-    "Obsidian pe Mac-ul lui. Româna simplă, fără em dash."
+    "Obsidian pe Mac-ul lui. Ca să-i trimiți un fișier pe Slack (clip, imagine, PDF, captură), pune pe un rând separat "
+    "„FIȘIER: <calea fișierului>”; podul îl încarcă în conversație. Un email sau un pas care pleacă în afară nu-l "
+    "faci tu: îl pui cu unelte/actiune și apare la el cu buton. Româna simplă, fără em dash."
 )
 
 MOD_SEDINTA = (
@@ -117,11 +126,12 @@ class Birou:
         self.stare = Stare()
         self.sem = asyncio.Semaphore(PARALEL)
         self.lacate: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.cost_sesiuni: dict[str, float] = {}
 
     # ---------- Claude ----------
 
     async def claude(self, prompt: str, agent: str | None = None, sesiune: str | None = None,
-                     model: str | None = None, efort: str = "low") -> tuple[str, str]:
+                     model: str | None = None, efort: str = "low", conv: dict | None = None) -> tuple[str, str]:
         """Rulează un angajat. Context minim: doar setările biroului, fără plugin-urile lui Alexandru, iar
         uneltele de afară (Gmail etc.) doar la cine are nevoie de ele. Măsurat pe 26 oct: un mesaj simplu
         costa 0,20 $ pe Opus cu tot încărcat, 0,057 $ pe Sonnet cu context minim."""
@@ -130,15 +140,20 @@ class Birou:
                 "--setting-sources", "project,local", "--exclude-dynamic-system-prompt-sections"]
         if agent:
             args += ["--agent", agent, "--disable-slash-commands"]
+            if agent in CU_BROWSER:
+                # --mcp-config ia oricâte valori după el; pus la început, nu înghite mesajul de la final.
+                args[2:2] = ["--mcp-config", str(MCP_BROWSER)]
             if agent not in CU_CONECTORI:
                 args += ["--strict-mcp-config"]
         if sesiune:
             args += ["--resume", sesiune]
         args.append(prompt)
+        # unelte/actiune află de aici cine a cerut și în ce conversație arată butonul.
+        env = dict(os.environ, **{f"BIROU_{k.upper()}": v or "" for k, v in (conv or {}).items()})
         async with self.sem:
             start = time.monotonic()
             proc = await asyncio.create_subprocess_exec(
-                *args, cwd=ECHIPA, stdin=asyncio.subprocess.DEVNULL,
+                *args, cwd=ECHIPA, env=env, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             try:
                 out, err = await asyncio.wait_for(proc.communicate(), TIMP_MAXIM)
@@ -154,16 +169,21 @@ class Birou:
             if e_limita(text):
                 raise Limita(text) from None
             if sesiune and "conversation" in text.lower():
-                return await self.claude(prompt, agent, None, model, efort)
+                return await self.claude(prompt, agent, None, model, efort, conv)
             raise RuntimeError(text[-400:] or f"claude a ieșit cu codul {proc.returncode}") from None
         rezultat = (d.get("result") or "").strip()
-        log.info("claude %s: %.0f s, %s, %.3f $", agent or "sef", durata, model or MODEL_IMPLICIT,
-                 d.get("total_cost_usd") or 0)
+        # La o conversație reluată, costul raportat e al întregii sesiuni; în jurnal intră doar mesajul ăsta.
+        total = d.get("total_cost_usd") or 0
+        sid = d.get("session_id", "")
+        cost = total - self.cost_sesiuni.get(sesiune or "", 0) if sesiune == sid else total
+        self.cost_sesiuni[sid] = total
+        log.info("claude %s: %.0f s, %s, %.3f $ (sesiunea: %.3f $)", agent or "sef", durata, model or MODEL_IMPLICIT,
+                 cost, total)
         if d.get("is_error"):
             if e_limita(rezultat):
                 raise Limita(rezultat)
             if sesiune and "conversation" in rezultat.lower():
-                return await self.claude(prompt, agent, None, model, efort)
+                return await self.claude(prompt, agent, None, model, efort, conv)
             raise RuntimeError(rezultat[-400:] or "eroare fără mesaj")
         return rezultat, d.get("session_id", "")
 
@@ -191,6 +211,32 @@ class Birou:
             else:
                 pastrate.append(f"(N-am găsit nota {cale}.)")
         return "\n".join(pastrate).rstrip(), deschise
+
+    @staticmethod
+    def fisiere(text: str) -> tuple[str, list[Path], list[str]]:
+        """Scoate rândurile „FIȘIER: …”. Întoarce textul rămas, fișierele bune și ce n-a mers."""
+        pastrate, bune, rele = [], [], []
+        for linie in text.splitlines():
+            m = re.match(r"^\s*\**FI[SȘ]IER:\**\s*`?(.+?)`?\s*$", linie, re.I)
+            if not m:
+                pastrate.append(linie)
+                continue
+            p = Path(m.group(1).strip().strip('"')).expanduser()
+            p = (p if p.is_absolute() else ECHIPA / p).resolve()
+            if p.is_file() and any(loc in p.parents for loc in LOCURI_FISIERE) and ".env" not in p.name:
+                bune.append(p)
+            else:
+                rele.append(m.group(1).strip())
+        return "\n".join(pastrate).rstrip(), bune, rele
+
+    async def incarca(self, a: Angajat, canal: str, fir: str | None, fisiere: list[Path]) -> None:
+        for p in fisiere:
+            try:
+                await self.client(a).files_upload_v2(channel=canal, thread_ts=fir, file=str(p), filename=p.name,
+                                                     title=p.name)
+            except Exception as e:  # noqa: BLE001 - spune ce n-a mers, nu pierde mesajul
+                log.exception("încărcarea %s", p)
+                await self.posteaza(a, canal, f"N-am putut încărca {p.name} ({e}). E pe Mac la {p}", fir)
 
     # ---------- Slack ----------
 
@@ -232,7 +278,8 @@ class Birou:
                 sesiune, context = await self._sesiune_sau_istoric(a, cheie, canal, fir, ts_mesaj)
                 rezultat, sesiune = await self.claude(
                     f"[Slack, {unde}, de la Alexandru] {context}{text}", agent=a.agent, sesiune=sesiune,
-                    model=model, efort=efort)
+                    model=model, efort=efort,
+                    conv={"angajat": a.key, "cheie": cheie, "canal": canal, "fir": fir})
                 info = self.stare.meta.setdefault(cheie, {"n": 0})
                 info["n"] = info.get("n", 0) + 1 if info.get("id") == sesiune else 1
                 info.update(id=sesiune, ultima=time.time())
@@ -242,7 +289,11 @@ class Birou:
                 rezultat, deschise = self.deschide(rezultat)
                 if deschise:
                     rezultat += "\n\n_Am deschis pe laptop, în Obsidian: " + ", ".join(deschise) + "_"
+                rezultat, de_incarcat, lipsa = self.fisiere(rezultat)
+                if lipsa:
+                    rezultat += "\n\n_N-am găsit sau n-am voie să trimit: " + ", ".join(lipsa) + "_"
                 await self.posteaza(a, canal, rezultat, fir)
+                await self.incarca(a, canal, fir, de_incarcat)
                 await self.reactie(a, canal, ts_mesaj, "white_check_mark")
             except Limita as e:
                 await self.posteaza(a, canal, f"Am atins limita abonamentului Claude ({e}). Scrieți-mi din nou după "
@@ -299,6 +350,8 @@ class Birou:
             async def mentiune(event):  # rutarea din canale o face șeful de cabinet, din mesajul întreg
                 pass
 
+            self._butoane_actiuni(app)
+
         sef = self.apps.get(SEF.key)
         if not sef:
             return
@@ -351,6 +404,34 @@ class Birou:
             text = view["state"]["values"]["motiv"]["text"]["value"] or ""
             asyncio.create_task(self.decide({"actions": [{"value": meta["cheie"]}], "channel": {"id": meta["canal"]},
                                              "message": {"ts": meta["ts"]}}, aprobat=False, motiv=text))
+
+    def _butoane_actiuni(self, app: AsyncApp) -> None:
+        @app.action("act_da")
+        async def da(ack, body):
+            await ack()
+            if body["user"]["id"] == self.proprietar:
+                asyncio.create_task(self.decide_actiune(body["actions"][0]["value"], aprobat=True))
+
+        @app.action("act_nu")
+        async def nu(ack, body, client):
+            await ack()
+            if body["user"]["id"] != self.proprietar:
+                return
+            await client.views_open(trigger_id=body["trigger_id"], view={
+                "type": "modal", "callback_id": "act_motiv", "private_metadata": body["actions"][0]["value"],
+                "title": {"type": "plain_text", "text": "Respinge"},
+                "submit": {"type": "plain_text", "text": "Respinge"},
+                "close": {"type": "plain_text", "text": "Renunță"},
+                "blocks": [{"type": "input", "block_id": "motiv", "optional": True,
+                            "label": {"type": "plain_text", "text": "Ce să schimbe? (îl refac după asta)"},
+                            "element": {"type": "plain_text_input", "action_id": "text", "multiline": True}}],
+            })
+
+        @app.view("act_motiv")
+        async def motiv(ack, view):
+            await ack()
+            text = view["state"]["values"]["motiv"]["text"]["value"] or ""
+            asyncio.create_task(self.decide_actiune(view["private_metadata"], aprobat=False, motiv=text))
 
     def _ascultator_mesaje(self, a: Angajat):
         async def mesaj(event):
@@ -509,6 +590,93 @@ class Birou:
             rezultat = f"N-am reușit: {ex}"
         await self.posteaza(SEF, canal, rezultat, ts)
 
+    # ---------- acțiunile angajaților (email, pași în browser) ----------
+
+    def _unde(self, a: dict) -> tuple[Angajat, str | None, str | None, str]:
+        """Angajatul, canalul, firul și cheia conversației în care arată butonul."""
+        ang = DUPA_KEY.get(a.get("cine") or "", SEF)
+        c = a.get("conversatie") or {}
+        return ang, c.get("canal") or None, c.get("fir") or None, c.get("cheie") or f"{ang.key}:dm"
+
+    async def publica_actiuni(self) -> None:
+        for a in actiuni.toate():
+            if a["stare"] != "asteapta" or a.get("slack"):
+                continue
+            ang, canal, fir, _ = self._unde(a)
+            if ang.key not in self.apps:
+                ang = SEF
+            if not canal:
+                canal = (await self.client(ang).conversations_open(users=self.proprietar))["channel"]["id"]
+            text = f"Cer OK: {a.get('subiect') or a.get('titlu')}"
+            r = await self.client(ang).chat_postMessage(channel=canal, thread_ts=fir, text=text,
+                                                        blocks=actiuni.blocuri(a), unfurl_links=False,
+                                                        unfurl_media=False)
+            a["slack"] = {"canal": canal, "ts": r["ts"], "app": ang.key}
+            if not actiuni.email_configurat() and a["tip"] == "email":
+                await self.posteaza(ang, canal, "Emailul firmei nu e legat încă, deci „Trimite” n-o să meargă până "
+                                                "nu e pusă parola de aplicație (vezi README-ul podului).", fir or r["ts"])
+            actiuni.salveaza(a)
+
+    async def decide_actiune(self, id_: str, aprobat: bool, motiv: str = "") -> None:
+        a = actiuni.citeste_una(id_)
+        if not a or a["stare"] != "asteapta":
+            return
+        a["stare"], a["decis"] = "in lucru", time.time()
+        actiuni.salveaza(a)
+        ang, canal, fir, cheie = self._unde(a)
+        s = a.get("slack", {})
+        app_ang = DUPA_KEY.get(s.get("app", ""), ang)
+        ora = datetime.now().strftime("%H:%M")
+
+        async def marcheaza(stare: str) -> None:
+            await self.client(app_ang).chat_update(channel=s["canal"], ts=s["ts"], text=stare,
+                                                   blocks=actiuni.blocuri(a, stare))
+
+        if not aprobat:
+            a["stare"], a["motiv"] = "respins", motiv
+            actiuni.salveaza(a)
+            actiuni.noteaza(a, "respins", motiv or "fără motiv")
+            await marcheaza(f"*Respins* la {ora}" + (f": {motiv}" if motiv else ""))
+            if motiv:
+                await self.raspunde(ang, f"Am respins „{a.get('subiect') or a.get('titlu')}” (acțiunea {id_}). "
+                                         f"Ce să schimbi: {motiv}. Refă-o și pune-o din nou cu unelte/actiune.",
+                                    s["canal"], s["ts"], fir, cheie, "aprobare respinsă")
+            return
+        if a["tip"] == "email":
+            await marcheaza(f"Se trimite… ({ora})")
+            try:
+                mid = await asyncio.to_thread(actiuni.trimite_email, a)
+            except Exception as e:  # noqa: BLE001 - butonul revine, ca să se poată încerca din nou
+                log.exception("emailul %s", id_)
+                a["stare"] = "asteapta"
+                a.pop("decis", None)
+                actiuni.salveaza(a)
+                await self.client(app_ang).chat_update(channel=s["canal"], ts=s["ts"], text="Cer OK",
+                                                       blocks=actiuni.blocuri(a))
+                await self.posteaza(app_ang, s["canal"], f"N-a plecat: {e}", fir or s["ts"])
+                return
+            a["stare"], a["dovada"] = "trimis", mid
+            actiuni.salveaza(a)
+            actiuni.noteaza(a, "trimis", mid)
+            await marcheaza(f"*Trimis* la {ora}, de pe {actiuni.ADRESA_FIRMEI}")
+            return
+        a["stare"] = "aprobat"
+        actiuni.salveaza(a)
+        actiuni.noteaza(a, "aprobat", "îl face " + ang.prenume)
+        await marcheaza(f"*Aprobat* la {ora}. {ang.prenume} se ocupă.")
+        await self.raspunde(ang, f"Am apăsat «Fă-o» pentru „{a['titlu']}” (acțiunea {id_}). Fă acum exact pasul "
+                                 f"descris, nimic în plus:\n{a['text']}\nApoi spune-mi ce s-a întâmplat, cu dovada "
+                                 "(link, număr de confirmare sau captură trimisă cu FIȘIER:).",
+                            s["canal"], s["ts"], fir, cheie, "aprobare")
+
+    async def paznic_actiuni(self) -> None:
+        while True:
+            try:
+                await self.publica_actiuni()
+            except Exception:  # noqa: BLE001
+                log.exception("paznicul acțiunilor")
+            await asyncio.sleep(3)
+
     async def paznic_aprobari(self) -> None:
         """Ce apare nou în De aprobat.md ajunge singur în #aprobari, cu butoane."""
         ultima = 0.0
@@ -567,6 +735,7 @@ class Birou:
             await AsyncSocketModeHandler(app, self.app_tokens[key]).connect_async()
             log.info("%s e conectat", DUPA_KEY[key].nume)
         asyncio.create_task(self.paznic_aprobari())
+        asyncio.create_task(self.paznic_actiuni())
         await asyncio.Event().wait()
 
 

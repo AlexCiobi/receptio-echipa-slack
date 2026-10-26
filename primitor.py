@@ -13,8 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from cheie import ascuns, scrie
 
-NUME_PERMIS = re.compile(r"^SLACK_[A-Z_]+$")
+NUME_PERMIS = re.compile(r"^(SLACK_[A-Z_]+|EMAIL_PAROLA)$")
 PREFIXE = ("xoxb-", "xapp-", "xoxe.xoxp-", "xoxe-")
+PAROLA_APLICATIE = re.compile(r"^[a-z]{16}$")   # parola de aplicație Google: 16 litere
 
 
 class Primitor(BaseHTTPRequestHandler):
@@ -34,7 +35,11 @@ class Primitor(BaseHTTPRequestHandler):
         try:
             date = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             nume, valoare = date["nume"], date["valoare"].strip()
-            if not NUME_PERMIS.match(nume) or not valoare.startswith(PREFIXE):
+            if nume == "EMAIL_PAROLA":
+                valoare = valoare.replace(" ", "")
+                if not PAROLA_APLICATIE.match(valoare):
+                    raise ValueError("parola de aplicație are 16 litere")
+            elif not NUME_PERMIS.match(nume) or not valoare.startswith(PREFIXE):
                 raise ValueError("nume sau cheie neașteptată")
             scrie(nume, valoare)
             print(f"primit {nume}: {ascuns(valoare)}", flush=True)

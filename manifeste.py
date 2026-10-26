@@ -4,7 +4,7 @@ from echipa import BRAND_BG, SEF, Angajat
 
 SCOPES_ANGAJAT = [
     "app_mentions:read", "chat:write", "im:history", "im:read", "im:write",
-    "reactions:write", "users:read", "channels:read",
+    "reactions:write", "users:read", "channels:read", "files:write",
 ]
 SCOPES_SEF = SCOPES_ANGAJAT + [
     "channels:history", "channels:manage", "channels:join", "chat:write.public", "commands",

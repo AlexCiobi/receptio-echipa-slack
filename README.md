@@ -21,6 +21,18 @@ Podul dintre workspace-ul Slack „Receptio” (receptio-workspace.slack.com) ș
   apare în `logs/birou.log`.
 - ⏳ pe mesajul tău = lucrează; ✅ = gata. După 2 minute spune „Încă lucrez”. Cel mult două sarcini deodată.
 
+## Ce pot face angajații singuri (din 26 oct)
+
+- **Email de pe contact@receptio.ro**: angajatul rulează `unelte/actiune email …`; cardul apare în conversația lui,
+  „Trimite” îl trimite direct prin SMTP Gmail (`actiuni.py`), fără să pornească vreun agent. Cere în `.env`
+  `EMAIL_UTILIZATOR` (Gmail-ul lui), `EMAIL_PAROLA` (parolă de aplicație Google) și adresa adăugată în Gmail la
+  „Send mail as”. SPF-ul receptio.ro include `_spf.google.com`. Cel mult 40 pe zi.
+- **Pași în browser** (formulare, LinkedIn): `unelte/actiune pas …`; „Fă-o” îl trezește pe angajat în aceeași
+  conversație. Browserul biroului e serviciul `ro.receptio.browser` (Playwright MCP pe localhost:8931, profil în
+  `~/.receptio-birou/browser`), folosit de cei din `CU_BROWSER`.
+- **Fișiere pe Slack**: rândul `FIȘIER: <cale>` din răspuns se încarcă în conversație (scope `files:write`).
+- **Clipuri**: Ilinca randează cu `unelte/randeaza` din `~/recepta/web-video`.
+
 ## Cum rulează
 
 - Serviciu macOS `ro.receptio.birou` (`~/Library/LaunchAgents/ro.receptio.birou.plist`): pornește la deschiderea
