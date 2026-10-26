@@ -16,11 +16,13 @@ import asyncio
 import json
 import logging
 import re
+import subprocess
 import time
 from collections import defaultdict
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from urllib.parse import quote
 
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
@@ -35,9 +37,17 @@ STARE = AICI / "state.json"
 PARALEL = 2
 TIMP_MAXIM = 30 * 60
 
-STIL = ("Vorbești cu Alexandru pe Slack. Ce răspunzi devine mesajul de Slack: scurt (cel mult 10-15 rânduri), "
-        "fără tabele late; lucrarea completă o pui într-o notă din birou și dai calea ei. Nu poți pune întrebări "
-        "cu butoane: întrebările le scrii numerotate, cu varianta recomandată. Româna simplă, fără em dash.")
+STIL = (
+    "Vorbești direct cu Alexandru, CEO-ul, pe Slack, fără intermediar. Pe Slack nu există șef de cabinet între voi: "
+    "ce scrii tu ajunge exact așa la el. Te adresezi lui la persoana a doua („tu”), ca un coleg care îi răspunde "
+    "șefului. Nu scrie niciodată „Iată ce îi spun lui Alexandru”, „Gata.” urmat de un raport despre el la persoana "
+    "a treia sau rapoarte „pentru șeful de cabinet”; începi direct cu răspunsul. "
+    "Mesajul e scurt (cel mult 10-15 rânduri), fără tabele late; lucrarea completă o pui într-o notă din birou și "
+    "dai calea ei. Nu poți pune întrebări cu butoane: le scrii numerotate, cu varianta recomandată. "
+    "Dacă Alexandru îți cere să-i deschizi o notă sau un fișier pe laptop, pune la finalul răspunsului, pe un rând "
+    "separat, „DESCHIDE: <calea notei, relativă la biroul Echipa sau la seiful Receptio>”; o deschide podul în "
+    "Obsidian pe Mac-ul lui. Româna simplă, fără em dash."
+)
 
 MOD_SEDINTA = (
     "[Slack, ședința echipei] Mod ședință. Nu începe lucruri noi. Uită-te în memoria ta și în dosarul tău "
@@ -135,6 +145,31 @@ class Birou:
             raise RuntimeError(rezultat[-400:] or "eroare fără mesaj")
         return rezultat, d.get("session_id", "")
 
+    # ---------- deschiderea notelor pe Mac ----------
+
+    @staticmethod
+    def deschide(text: str) -> tuple[str, list[str]]:
+        """Scoate rândurile „DESCHIDE: …” și deschide notele în Obsidian; doar din seiful Receptio."""
+        seif = ECHIPA.parent
+        pastrate, deschise = [], []
+        for linie in text.splitlines():
+            m = re.match(r"^\s*\**DESCHIDE:\**\s*`?(.+?)`?\s*$", linie)
+            if not m:
+                pastrate.append(linie)
+                continue
+            cale = m.group(1).strip().strip('"')
+            for baza in (ECHIPA, seif):
+                p = (baza / cale).resolve()
+                if p.exists() and (p == seif or seif in p.parents):
+                    rel = p.relative_to(seif.parent)  # relativ la rădăcina seifului Obsidian
+                    uri = "obsidian://open?vault=" + quote(seif.parent.name) + "&file=" + quote(str(rel))
+                    subprocess.run(["open", uri], check=False)
+                    deschise.append(p.name)
+                    break
+            else:
+                pastrate.append(f"(N-am găsit nota {cale}.)")
+        return "\n".join(pastrate).rstrip(), deschise
+
     # ---------- Slack ----------
 
     def client(self, a: Angajat):
@@ -176,6 +211,9 @@ class Birou:
                 if sesiune:
                     self.stare.sesiuni[cheie] = sesiune
                     self.stare.salveaza()
+                rezultat, deschise = self.deschide(rezultat)
+                if deschise:
+                    rezultat += "\n\n_Am deschis pe laptop, în Obsidian: " + ", ".join(deschise) + "_"
                 await self.posteaza(a, canal, rezultat, fir)
                 await self.reactie(a, canal, ts_mesaj, "white_check_mark")
             except Limita as e:
